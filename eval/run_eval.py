@@ -116,7 +116,7 @@ def main() -> None:
 
     print(f"Running M6 eval: intents={len(intents)} model={model} fallback={env_cfg.gemini_fallback_model}", flush=True)
 
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         port = _free_port()
         base = f"http://127.0.0.1:{port}"
         cfg = Settings(
@@ -184,6 +184,7 @@ def main() -> None:
         finally:
             server.should_exit = True
             thread.join(timeout=5.0)
+            app.state.db.dispose()
 
     passed_count = sum(1 for r in results if r["passed"])
     degraded_count = sum(1 for r in results if r["degraded"])
