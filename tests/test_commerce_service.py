@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from pathlib import Path
 
 import pytest
+from sqlalchemy import inspect, text
 
 from app.core.database import DatabaseManager
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
@@ -34,12 +36,10 @@ def test_search_restaurants_includes_spice_level_zero_by_default(tmp_path: Path)
     assert r007.price == 148
     assert r007.dish_name == "Rasmalai"
 
-    # Explicit min_spice=4 still filters out spice_level == 0 dishes.
     spicy_matches = svc.search_restaurants(uid, max_price=500, min_spice=4)
     assert all(
         app.state.catalog.dishes[m.dish_id]["spice_level"] >= 4 for m in spicy_matches
     )
-    # Verify deterministic sorting: rating desc, eta asc, price asc, id asc.
     sort_keys = [(-m.rating, m.eta, m.price, m.id) for m in default_matches]
     assert sort_keys == sorted(sort_keys)
 
@@ -77,14 +77,16 @@ def test_view_cart_preserves_active_preview_and_clears_when_expired(tmp_path: Pa
     assert noop.confirmation_id == preview.confirmation_id
 
     # Force expiry in DB and confirm view_cart hides expired confirmation_id.
-    with app.state.db.write_transaction() as conn:
-        import json
-
-        raw = json.loads(
-            conn.execute("SELECT cart FROM users WHERE uid=?", (uid,)).fetchone()[0]
-        )
+    with app.state.db.write_session() as session:
+        raw_str = session.execute(
+            text("SELECT cart FROM users WHERE uid=:uid"), {"uid": uid}
+        ).scalar_one()
+        raw = json.loads(raw_str)
         raw["expires_at"] = time.time() - 10
-        conn.execute("UPDATE users SET cart=? WHERE uid=?", (json.dumps(raw), uid))
+        session.execute(
+            text("UPDATE users SET cart=:cart WHERE uid=:uid"),
+            {"cart": json.dumps(raw), "uid": uid},
+        )
 
     after_expiry = svc.view_cart(uid)
     assert after_expiry.confirmation_id is None
@@ -126,29 +128,28 @@ def test_order_snapshot_and_lifecycle_cancellation(tmp_path: Path):
     assert order.line_items[0].dish_id == "D0001"
     assert order.line_items[0].line_total == order.cart.total
 
-    # Track returns snapshot fields and advances across stages every 30s.
     assert svc.track_order(uid, order.order_id).status == "PLACED"
-    with app.state.db.write_transaction() as conn:
-        conn.execute(
-            "UPDATE orders SET created=? WHERE id=?",
-            (time.time() - 35, order.order_id),
+    with app.state.db.write_session() as session:
+        session.execute(
+            text("UPDATE orders SET created=:ts WHERE id=:oid"),
+            {"ts": time.time() - 35, "oid": order.order_id},
         )
     assert svc.track_order(uid, order.order_id).status == "ACCEPTED"
 
-    with app.state.db.write_transaction() as conn:
-        conn.execute(
-            "UPDATE orders SET created=? WHERE id=?",
-            (time.time() - 65, order.order_id),
+    with app.state.db.write_session() as session:
+        session.execute(
+            text("UPDATE orders SET created=:ts WHERE id=:oid"),
+            {"ts": time.time() - 65, "oid": order.order_id},
         )
     assert svc.track_order(uid, order.order_id).status == "PREPARING"
 
     with pytest.raises(ConflictError, match="Too late to cancel"):
         svc.cancel_order(uid, order.order_id)
 
-    with app.state.db.write_transaction() as conn:
-        conn.execute(
-            "UPDATE orders SET created=? WHERE id=?",
-            (time.time() - 125, order.order_id),
+    with app.state.db.write_session() as session:
+        session.execute(
+            text("UPDATE orders SET created=:ts WHERE id=:oid"),
+            {"ts": time.time() - 125, "oid": order.order_id},
         )
     assert svc.track_order(uid, order.order_id).status == "DELIVERED"
     assert len(svc.list_orders(uid)) == 1
@@ -202,8 +203,12 @@ def test_legacy_phase1_sqlite_migration(tmp_path: Path):
     db.init_db()
     db.init_db()  # idempotent second run
 
-    with db.read_connection() as read_conn:
-        user_cols = {r[1] for r in read_conn.execute("PRAGMA table_info(users)").fetchall()}
-        order_cols = {r[1] for r in read_conn.execute("PRAGMA table_info(orders)").fetchall()}
-    assert {"created_at", "expires_at", "revoked"}.issubset(user_cols)
-    assert "snapshot" in order_cols
+    with db.engine.connect() as read_conn:
+        insp = inspect(read_conn)
+        user_cols = {c["name"] for c in insp.get_columns("users")}
+        order_cols = {c["name"] for c in insp.get_columns("orders")}
+        tables = set(insp.get_table_names())
+    assert {"account_id", "created_at", "expires_at", "revoked"}.issubset(user_cols)
+    assert {"account_id", "snapshot"}.issubset(order_cols)
+    assert {"accounts", "conversations", "conversation_messages"}.issubset(tables)
+    db.dispose()

@@ -12,7 +12,12 @@ from tests.conftest import auth_headers, issue_token, make_app
 def test_health_endpoint(client: TestClient):
     resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "restaurants": 120, "dishes": 3000}
+    assert resp.json() == {
+        "status": "ok",
+        "database": "sqlite",
+        "restaurants": 120,
+        "dishes": 3000,
+    }
 
 
 def test_eval_token_validation(client: TestClient):

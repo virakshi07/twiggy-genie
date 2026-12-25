@@ -13,10 +13,12 @@ router = APIRouter(tags=["eval"])
 
 @router.get("/health", response_model=HealthResponse)
 def health(request: Request) -> HealthResponse:
-    """Lightweight liveness/readiness endpoint showing loaded catalog counts."""
+    """Lightweight liveness/readiness endpoint showing DB backend and loaded catalog counts."""
     catalog = request.app.state.catalog
+    settings = request.app.state.settings
     return HealthResponse(
         status="ok",
+        database=settings.db_backend,
         restaurants=len(catalog.restaurants),
         dishes=len(catalog.dishes),
     )

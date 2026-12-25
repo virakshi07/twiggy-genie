@@ -14,9 +14,11 @@ from app.main import create_app
 
 
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
-    """Create isolated Settings pointing at a temporary SQLite database."""
+    """Create isolated Settings pointing at a temporary SQLite DB (never touches Supabase/Gemini)."""
     params: dict[str, Any] = {
         "db_path": str(tmp_path / "test_twiggy.db"),
+        "database_url": "",
+        "gemini_api_key": "",
     }
     params.update(overrides)
     return Settings(**params)

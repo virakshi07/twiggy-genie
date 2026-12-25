@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.middleware import get_authenticated_uid
+from app.core.exceptions import ValidationError
+from app.services.guardrails import (
+    calculate_travel_minutes,
+    is_dish_safe,
+    is_restaurant_available,
+)
 from app.models.schemas import (
     AddToCartRequest,
     ApprovalRequest,
@@ -21,9 +27,75 @@ from app.models.schemas import (
 router = APIRouter(prefix="/api", tags=["commerce"])
 
 
+@router.get("/state")
+def get_state(request: Request, uid: str = Depends(get_authenticated_uid)) -> dict:
+    """Combined bootstrap payload for the React frontend (email, profile, cart, orders)."""
+    auth = request.app.state.auth_service
+    commerce = request.app.state.commerce_service
+    info = auth.get_account_info(uid)
+    profile = auth.get_profile(uid)
+    cart = commerce.view_cart(uid)
+    orders = commerce.list_orders(uid)
+    return {
+        "email": info.email if info else None,
+        "profile": profile.model_dump(),
+        "cart": cart.model_dump(),
+        "orders": [o.model_dump() for o in orders],
+        "catalog_counts": {
+            "restaurants": len(request.app.state.catalog.restaurants),
+            "dishes": len(request.app.state.catalog.dishes),
+        },
+    }
+
+
+@router.get("/menu")
+def get_full_menu(request: Request, uid: str = Depends(get_authenticated_uid)) -> list[dict]:
+    """Return all 3,000 catalog dishes annotated with live availability and dietary eligibility."""
+    profile = request.app.state.auth_service.get_profile(uid)
+    catalog = request.app.state.catalog
+    enforce_hours = request.app.state.settings.enforce_open_hours
+    items: list[dict] = []
+    for dish in catalog.dishes.values():
+        rest = catalog.restaurants[dish["restaurant_id"]]
+        available = is_restaurant_available(
+            profile, rest, enforce_open_hours=enforce_hours
+        )
+        eligible = is_dish_safe(profile, dish)
+        eta = (
+            calculate_travel_minutes(profile, rest) + dish["prep_minutes"]
+            if rest["city"] == profile.city
+            else dish["prep_minutes"]
+        )
+        items.append(
+            {
+                **dish,
+                "restaurant": rest["name"],
+                "city": rest["city"],
+                "cuisine": rest["cuisine"],
+                "eta": eta,
+                "available": available,
+                "eligible": eligible,
+            }
+        )
+    return items
+
+
 @router.get("/profile", response_model=Profile)
 def get_profile(request: Request, uid: str = Depends(get_authenticated_uid)) -> Profile:
     return request.app.state.auth_service.get_profile(uid)
+
+
+@router.put("/profile", response_model=Profile)
+def update_profile(
+    profile: Profile,
+    request: Request,
+    uid: str = Depends(get_authenticated_uid),
+) -> Profile:
+    """Persist updated address, city, diet, allergens, and budget."""
+    try:
+        return request.app.state.auth_service.update_profile(uid, profile)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/auth/revoke")
@@ -101,6 +173,28 @@ def approve_order(
 ) -> ApprovalResponse:
     """Out-of-band human approval endpoint (never exposed as an MCP tool)."""
     return request.app.state.commerce_service.approve_order(
+        uid,
+        body.confirmation_id,
+        approve_budget=body.approve_budget,
+        confirm_again=body.confirm_again,
+    )
+
+
+@router.post("/orders/confirm", response_model=Order)
+def confirm_and_place_order(
+    body: PlaceOrderRequest,
+    request: Request,
+    uid: str = Depends(get_authenticated_uid),
+) -> Order:
+    """Out-of-band human checkout: records server-side approval and atomically places the order."""
+    commerce = request.app.state.commerce_service
+    commerce.approve_order(
+        uid,
+        body.confirmation_id,
+        approve_budget=body.approve_budget,
+        confirm_again=body.confirm_again,
+    )
+    return commerce.place_order(
         uid,
         body.confirmation_id,
         approve_budget=body.approve_budget,

@@ -116,6 +116,52 @@ class TokenResponse(BaseModel):
     token: str
 
 
+class SignupRequest(BaseModel):
+    """Register a new persistent Twiggy Genie account."""
+
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+    display_name: str = Field("", max_length=100)
+    profile: Profile
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        email = value.strip().lower()
+        if "@" not in email or "." not in email.split("@", 1)[-1] or " " in email:
+            raise ValueError("Enter a valid email address")
+        return email
+
+    @field_validator("display_name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        return value.strip()
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        return value.strip().lower()
+
+
+class AccountInfo(BaseModel):
+    id: str
+    email: str
+    display_name: str
+    profile: Profile
+    created_at: float
+
+
+class AuthResponse(BaseModel):
+    token: str
+    expires_at: float
+    account: AccountInfo
+
+
 class AddToCartRequest(BaseModel):
     dish_id: str = Field(..., min_length=1, max_length=20)
     quantity: int = Field(1, ge=0, le=50)
@@ -159,5 +205,73 @@ class RestaurantDetail(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str
+    database: str = "sqlite"
     restaurants: int
     dishes: int
+
+
+# --- Phase 3: Conversational AI Agent schemas ---
+
+
+class ToolTraceEntry(BaseModel):
+    """Readable summary of one MCP tool call executed by the Gemini agent."""
+
+    tool: str
+    arguments: dict
+    is_error: bool = False
+    summary: str
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    conversation_id: str | None = Field(None, max_length=64)
+
+    @field_validator("message")
+    @classmethod
+    def strip_message(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("Message cannot be blank")
+        return text
+
+
+class PendingConfirmation(BaseModel):
+    """Structured preview awaiting explicit out-of-band human approval."""
+
+    confirmation_id: str
+    total: int
+    over_budget: bool
+    extra_confirmation: bool
+    expires_at: float
+    items: dict[str, int]
+    restaurant_name: str | None = None
+
+
+class ChatResponse(BaseModel):
+    conversation_id: str
+    reply: str
+    tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
+    pending_confirmation: PendingConfirmation | None = None
+    model: str
+    degraded: bool = False
+
+
+class ChatMessageOut(BaseModel):
+    id: str
+    role: str
+    content: str
+    tool_trace: list[ToolTraceEntry] = Field(default_factory=list)
+    created_at: float
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
+    created_at: float
+    updated_at: float
+
+
+class ConversationDetail(BaseModel):
+    id: str
+    title: str
+    messages: list[ChatMessageOut]

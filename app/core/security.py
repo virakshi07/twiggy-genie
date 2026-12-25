@@ -1,4 +1,4 @@
-"""Cryptographic helpers and thread-safe in-memory sliding-window rate limiting."""
+"""Cryptographic helpers (Argon2id passwords, SHA-256 tokens) and rate limiting."""
 
 from __future__ import annotations
 
@@ -8,9 +8,27 @@ import threading
 import time
 from collections import deque
 
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+
+_password_hasher = PasswordHasher()
+
+
+def hash_password(password: str) -> str:
+    """Hash a user password with Argon2id (unique per-password salt)."""
+    return _password_hasher.hash(password)
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    """Verify a password against its Argon2id hash without leaking details."""
+    try:
+        return _password_hasher.verify(password_hash, password)
+    except (VerifyMismatchError, InvalidHashError, ValueError):
+        return False
+
 
 def digest_token(token: str) -> str:
-    """Hash a bearer token with SHA-256 so raw tokens are never stored in SQLite."""
+    """Hash a bearer token with SHA-256 so raw tokens are never stored in the database."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
@@ -27,7 +45,7 @@ def constant_time_equals(a: str | None, b: str | None) -> bool:
 
 
 class SlidingWindowRateLimiter:
-    """Simple per-key sliding-window rate limiter suitable for single-process SQLite mode."""
+    """Thread-safe per-key sliding-window rate limiter suitable for single-process deployments."""
 
     def __init__(self, max_requests: int, window_seconds: int) -> None:
         self.max_requests = max_requests

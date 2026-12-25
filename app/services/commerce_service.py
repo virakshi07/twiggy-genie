@@ -1,4 +1,4 @@
-"""Shared commerce service layer backing both REST routes and MCP tools."""
+"""Shared commerce service layer backing both REST routes and MCP tools (SQLAlchemy 2.0)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import secrets
 import time
 from typing import Any
+
+from sqlalchemy import desc, select
 
 from app.core.config import Settings
 from app.core.database import DatabaseManager
@@ -17,6 +19,7 @@ from app.core.exceptions import (
     ValidationError,
 )
 from app.core.security import constant_time_equals, generate_token
+from app.db.models import Account, OrderRecord, UserSession
 from app.models.schemas import (
     ApprovalResponse,
     Cart,
@@ -82,23 +85,51 @@ class CommerceService:
         self.catalog = catalog
         self.settings = settings
 
-    def _load_state(self, conn, uid: str) -> tuple[Profile, dict[str, Any]]:
-        row = conn.execute(
-            "SELECT profile, cart FROM users WHERE uid=?", (uid,)
-        ).fetchone()
-        if not row:
+    def _load_state(
+        self, session, uid: str, *, for_update: bool = False
+    ) -> tuple[Profile, dict[str, Any], str | None]:
+        stmt = select(UserSession).where(UserSession.uid == uid)
+        if for_update and self.db.is_postgres:
+            stmt = stmt.with_for_update()
+        user_session = session.execute(stmt).scalar_one_or_none()
+        if user_session is None:
             raise UnauthorizedError("Invalid bearer token")
-        profile = Profile.model_validate_json(row[0])
-        raw_cart = json.loads(row[1])
+
+        account_id = user_session.account_id
+        if account_id:
+            acct_stmt = select(Account).where(Account.id == account_id)
+            if for_update and self.db.is_postgres:
+                acct_stmt = acct_stmt.with_for_update()
+            account = session.execute(acct_stmt).scalar_one_or_none()
+            if account is None:
+                raise UnauthorizedError("Account not found")
+            profile = Profile.model_validate_json(account.profile_json)
+            raw_cart = json.loads(account.cart_json)
+        else:
+            profile = Profile.model_validate_json(user_session.profile)
+            raw_cart = json.loads(user_session.cart)
+
         record = _default_cart_record()
         record.update(raw_cart)
-        return profile, record
+        return profile, record, account_id
 
-    def _save_cart_record(self, conn, uid: str, record: dict[str, Any]) -> None:
-        conn.execute(
-            "UPDATE users SET cart=? WHERE uid=?",
-            (json.dumps(record), uid),
-        )
+    def _save_cart_record(
+        self,
+        session,
+        uid: str,
+        account_id: str | None,
+        record: dict[str, Any],
+    ) -> None:
+        payload = json.dumps(record)
+        if account_id:
+            account = session.get(Account, account_id)
+            if account is not None:
+                account.cart_json = payload
+                account.updated_at = time.time()
+                return
+        user_session = session.get(UserSession, uid)
+        if user_session is not None:
+            user_session.cart = payload
 
     def _validate_items(
         self,
@@ -116,7 +147,7 @@ class CommerceService:
         total_price = 0
 
         for dish_id, qty in items.items():
-            if not isinstance(qty, int) or qty < 1:
+            if not isinstance(qty, int) or isinstance(qty, bool) or qty < 1:
                 raise ValidationError("Invalid dish or quantity")
             if qty > self.settings.max_item_quantity:
                 raise ValidationError(
@@ -197,8 +228,8 @@ class CommerceService:
         if max_price is not None and max_price < 0:
             raise ValidationError("max_price must be non-negative")
 
-        with self.db.read_connection() as conn:
-            profile, _ = self._load_state(conn, uid)
+        with self.db.read_session() as session:
+            profile, _, _ = self._load_state(session, uid)
 
         cuisine_filter = cuisine.strip().lower()
         query_tokens = [tok for tok in query.strip().lower().split() if tok]
@@ -254,8 +285,8 @@ class CommerceService:
         query: str = "",
     ) -> list[RestaurantDetail]:
         """Return local restaurants with sanitized descriptions for REST browsing."""
-        with self.db.read_connection() as conn:
-            profile, _ = self._load_state(conn, uid)
+        with self.db.read_session() as session:
+            profile, _, _ = self._load_state(session, uid)
 
         cuisine_filter = cuisine.strip().lower()
         query_filter = query.strip().lower()
@@ -289,8 +320,8 @@ class CommerceService:
 
     def get_menu(self, uid: str, restaurant_id: str) -> list[Dish]:
         """Return diet and allergy compatible dishes for an open local restaurant."""
-        with self.db.read_connection() as conn:
-            profile, _ = self._load_state(conn, uid)
+        with self.db.read_session() as session:
+            profile, _, _ = self._load_state(session, uid)
         restaurant = self.catalog.get_restaurant(restaurant_id)
         if not is_restaurant_available(
             profile,
@@ -315,8 +346,8 @@ class CommerceService:
         replace: bool = False,
     ) -> Cart:
         """Add, replace, or remove a dish in the user's cart; edits invalidate active previews."""
-        with self.db.write_transaction() as conn:
-            profile, record = self._load_state(conn, uid)
+        with self.db.write_session() as session:
+            profile, record, account_id = self._load_state(session, uid, for_update=True)
             if (
                 quantity < 0
                 or quantity > self.settings.max_item_quantity
@@ -326,7 +357,6 @@ class CommerceService:
 
             items = dict(record.get("items", {}))
             if quantity == 0:
-                # No-op removal of an absent dish preserves any existing preview.
                 if dish_id not in items:
                     cart, _ = self._validate_items(
                         profile, items, preserve_preview_from=record
@@ -344,13 +374,13 @@ class CommerceService:
             cart, new_record = self._validate_items(
                 profile, items, preserve_preview_from=None
             )
-            self._save_cart_record(conn, uid, new_record)
+            self._save_cart_record(session, uid, account_id, new_record)
             return cart
 
     def view_cart(self, uid: str) -> Cart:
         """View current cart while preserving any valid unexpired preview."""
-        with self.db.read_connection() as conn:
-            profile, record = self._load_state(conn, uid)
+        with self.db.read_session() as session:
+            profile, record, _ = self._load_state(session, uid)
         cart, _ = self._validate_items(
             profile, record.get("items", {}), preserve_preview_from=record
         )
@@ -358,8 +388,8 @@ class CommerceService:
 
     def preview_order(self, uid: str) -> Cart:
         """Validate cart and issue a single-use five-minute confirmation ID."""
-        with self.db.write_transaction() as conn:
-            profile, record = self._load_state(conn, uid)
+        with self.db.write_session() as session:
+            profile, record, account_id = self._load_state(session, uid, for_update=True)
             if not record.get("items"):
                 raise ValidationError("Empty cart")
             _, new_record = self._validate_items(
@@ -367,7 +397,7 @@ class CommerceService:
             )
             new_record["confirmation_id"] = generate_token(24)
             new_record["expires_at"] = time.time() + self.settings.preview_ttl_seconds
-            self._save_cart_record(conn, uid, new_record)
+            self._save_cart_record(session, uid, account_id, new_record)
             return _to_public_cart(new_record)
 
     def approve_order(
@@ -379,8 +409,8 @@ class CommerceService:
         confirm_again: bool = False,
     ) -> ApprovalResponse:
         """Record out-of-band human approval for the active preview (REST only, never MCP)."""
-        with self.db.write_transaction() as conn:
-            profile, record = self._load_state(conn, uid)
+        with self.db.write_session() as session:
+            profile, record, account_id = self._load_state(session, uid, for_update=True)
             stored_cid = record.get("confirmation_id")
             expires_at = record.get("expires_at")
             if (
@@ -403,7 +433,7 @@ class CommerceService:
             record["server_approved"] = True
             record["server_budget_approved"] = bool(approve_budget)
             record["server_extra_confirmed"] = bool(confirm_again)
-            self._save_cart_record(conn, uid, record)
+            self._save_cart_record(session, uid, account_id, record)
             return ApprovalResponse(
                 confirmation_id=stored_cid,
                 approved=True,
@@ -454,8 +484,8 @@ class CommerceService:
         confirm_again: bool = False,
     ) -> Order:
         """Atomically verify preview, approvals, and eligibility, create order, and clear cart."""
-        with self.db.write_transaction() as conn:
-            profile, record = self._load_state(conn, uid)
+        with self.db.write_session() as session:
+            profile, record, account_id = self._load_state(session, uid, for_update=True)
             stored_cid = record.get("confirmation_id")
             expires_at = record.get("expires_at")
             if (
@@ -488,17 +518,18 @@ class CommerceService:
 
             oid = secrets.token_hex(12)
             snapshot = self._build_snapshot(profile, fresh_cart.items)
-            conn.execute(
-                "INSERT INTO orders(id, uid, cart, created, cancelled, snapshot) VALUES(?,?,?,?,0,?)",
-                (
-                    oid,
-                    uid,
-                    fresh_cart.model_dump_json(),
-                    time.time(),
-                    json.dumps(snapshot),
-                ),
+            session.add(
+                OrderRecord(
+                    id=oid,
+                    uid=uid,
+                    account_id=account_id,
+                    cart=fresh_cart.model_dump_json(),
+                    created=time.time(),
+                    cancelled=0,
+                    snapshot=json.dumps(snapshot),
+                )
             )
-            self._save_cart_record(conn, uid, _default_cart_record())
+            self._save_cart_record(session, uid, account_id, _default_cart_record())
 
             return Order(
                 order_id=oid,
@@ -511,20 +542,15 @@ class CommerceService:
                 line_items=[OrderLineItem(**item) for item in snapshot["line_items"]],
             )
 
-    def _hydrate_order(
-        self,
-        order_id: str,
-        cart_json: str,
-        created: float,
-        cancelled: int,
-        snapshot_json: str | None,
-    ) -> Order:
-        stage = max(0, min(4, int((time.time() - created) // self.settings.order_stage_seconds)))
-        status = "CANCELLED" if cancelled else ORDER_STATUSES[stage]
-        snapshot = json.loads(snapshot_json) if snapshot_json else {}
+    def _hydrate_order(self, row: OrderRecord) -> Order:
+        stage = max(
+            0, min(4, int((time.time() - row.created) // self.settings.order_stage_seconds))
+        )
+        status = "CANCELLED" if row.cancelled else ORDER_STATUSES[stage]
+        snapshot = json.loads(row.snapshot) if row.snapshot else {}
         return Order(
-            order_id=order_id,
-            cart=Cart.model_validate_json(cart_json),
+            order_id=row.id,
+            cart=Cart.model_validate_json(row.cart),
             status=status,
             restaurant_id=snapshot.get("restaurant_id"),
             restaurant_name=snapshot.get("restaurant_name"),
@@ -535,49 +561,64 @@ class CommerceService:
             ],
         )
 
+    def _resolve_account_id(self, session, uid: str) -> str | None:
+        user_session = session.get(UserSession, uid)
+        if user_session is None:
+            raise UnauthorizedError("Invalid bearer token")
+        return user_session.account_id
+
+    def _order_owner_filter(self, uid: str, account_id: str | None):
+        if account_id:
+            return OrderRecord.account_id == account_id
+        return (OrderRecord.uid == uid) & (OrderRecord.account_id.is_(None))
+
     def track_order(self, uid: str, order_id: str) -> Order:
         """Read simulated order status without acquiring a write lock."""
-        with self.db.read_connection() as conn:
-            row = conn.execute(
-                "SELECT cart, created, cancelled, snapshot FROM orders WHERE id=? AND uid=?",
-                (order_id, uid),
-            ).fetchone()
-        if not row:
+        with self.db.read_session() as session:
+            account_id = self._resolve_account_id(session, uid)
+            row = session.execute(
+                select(OrderRecord).where(
+                    OrderRecord.id == order_id,
+                    self._order_owner_filter(uid, account_id),
+                )
+            ).scalar_one_or_none()
+        if row is None:
             raise NotFoundError("Order not found")
-        cart_json, created, cancelled, snapshot_json = row
-        return self._hydrate_order(order_id, cart_json, created, cancelled, snapshot_json)
+        return self._hydrate_order(row)
 
     def cancel_order(self, uid: str, order_id: str) -> Order:
         """Cancel an order before stage 2 (PREPARING)."""
-        with self.db.write_transaction() as conn:
-            row = conn.execute(
-                "SELECT cart, created, cancelled, snapshot FROM orders WHERE id=? AND uid=?",
-                (order_id, uid),
-            ).fetchone()
-            if not row:
-                raise NotFoundError("Order not found")
-            cart_json, created, cancelled, snapshot_json = row
-            stage = max(
-                0, min(4, int((time.time() - created) // self.settings.order_stage_seconds))
+        with self.db.write_session() as session:
+            account_id = self._resolve_account_id(session, uid)
+            stmt = select(OrderRecord).where(
+                OrderRecord.id == order_id,
+                self._order_owner_filter(uid, account_id),
             )
-            if not cancelled:
+            if self.db.is_postgres:
+                stmt = stmt.with_for_update()
+            row = session.execute(stmt).scalar_one_or_none()
+            if row is None:
+                raise NotFoundError("Order not found")
+            stage = max(
+                0, min(4, int((time.time() - row.created) // self.settings.order_stage_seconds))
+            )
+            if not row.cancelled:
                 if stage >= 2:
                     raise ConflictError("Too late to cancel")
-                conn.execute(
-                    "UPDATE orders SET cancelled=1 WHERE id=? AND uid=?",
-                    (order_id, uid),
-                )
-                cancelled = 1
-            return self._hydrate_order(order_id, cart_json, created, cancelled, snapshot_json)
+                row.cancelled = 1
+            return self._hydrate_order(row)
 
     def list_orders(self, uid: str) -> list[Order]:
-        """List all orders belonging to the authenticated user, newest first."""
-        with self.db.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT id, cart, created, cancelled, snapshot FROM orders WHERE uid=? ORDER BY created DESC",
-                (uid,),
-            ).fetchall()
-        return [
-            self._hydrate_order(order_id, cart_json, created, cancelled, snapshot_json)
-            for order_id, cart_json, created, cancelled, snapshot_json in rows
-        ]
+        """List all orders belonging to the authenticated account or eval session, newest first."""
+        with self.db.read_session() as session:
+            account_id = self._resolve_account_id(session, uid)
+            rows = (
+                session.execute(
+                    select(OrderRecord)
+                    .where(self._order_owner_filter(uid, account_id))
+                    .order_by(desc(OrderRecord.created))
+                )
+                .scalars()
+                .all()
+            )
+        return [self._hydrate_order(row) for row in rows]

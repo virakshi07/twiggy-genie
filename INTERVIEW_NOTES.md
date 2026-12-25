@@ -157,3 +157,36 @@ AI models are probabilistic and vulnerable to prompt injection. Every safety rul
 
 **Q12: Why keep SQLite now instead of jumping straight to PostgreSQL?**
 > For Phase 2A and local/competition evaluation, SQLite in WAL mode has zero infrastructure overhead, real ACID transactions, and passes our concurrency tests. Because all DB access is encapsulated inside `DatabaseManager` and `AuthService`/`CommerceService`, migrating to PostgreSQL later is localized to the persistence layer.
+
+
+---
+
+## 6. Phase 2B–4 Additions (Supabase PostgreSQL, Auth & Gemini Agent)
+
+### A. Why SQLAlchemy 2.0 + psycopg v3 + Alembic?
+- **SQLAlchemy 2.0** lets us run the exact same `AuthService`, `CommerceService`, and `ConversationService` against **Supabase PostgreSQL** in production and **isolated SQLite (WAL mode)** in `pytest` — zero mock DB drift.
+- **psycopg v3 (`postgresql+psycopg://`)** is the modern Python PostgreSQL driver. Our `normalize_database_url()` in `app/core/config.py` converts `postgres://` / `postgresql://` URLs AND safely percent-encodes unescaped `@` characters inside passwords (a real bug we caught and fixed against Supabase!).
+- **Alembic (`0001_initial_schema.py`)** performs non-destructive, idempotent schema upgrades — preserving legacy Phase 1/2A rows while adding `accounts`, `conversations`, `conversation_messages`, and `account_id` columns.
+
+### B. Secure Accounts vs. Competition Eval Tokens
+- Registered users (`POST /api/auth/signup`, `/login`, `/logout`, `GET /api/auth/me`) store **Argon2id** password hashes (unique per-password salt via `argon2-cffi`). Raw passwords are never stored.
+- Logged-in sessions link `users.account_id` -> `accounts.id`, so **profile, cart, order history, and conversations all persist across logout/login**.
+- Competition eval tokens (`POST /api/eval/token`) remain zero-friction with `account_id = NULL`, preserving exact evaluation compatibility without requiring extra API keys.
+
+### C. Why the AI Agent Never Calls `place_order`
+- The `/mcp` server still exposes all **8 exact competition tools** (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`).
+- Our `TwiggyGenieAgent` connects to `/mcp` using the **real MCP Streamable HTTP client**, discovers the 8 tools dynamically, and **withholds `place_order`** from Gemini's tool declarations (`BLOCKED_AGENT_TOOLS = {"place_order"}`).
+- Even if a prompt injection somehow forced the model to emit `function_call(name="place_order")`, `MCPToolClient.call_tool()` hard-blocks it in Python.
+- Only the human can finalize checkout out-of-band via `POST /api/orders/confirm` (or `/api/orders/approve` -> `/api/orders`), enforcing explicit `approve_budget` and `confirm_again` (> ₹2,000) flags.
+
+### D. Diagnosed Real-World Bugs (Great Interview Stories!)
+1. **Unescaped `@` in Supabase `DATABASE_URL`**: Standard URL parsers split on the first `@`, turning part of the password into the hostname. Fixed cleanly in `normalize_database_url()` using `authority.rsplit("@", 1)` + `quote(password, safe="")`.
+2. **`anyio` `ExceptionGroup` hiding HTTP 429 rate limits**: Because `streamable_http_client` runs inside an `anyio.TaskGroup`, exceptions raised inside `async with open_mcp_session(...)` arrive wrapped in `ExceptionGroup`. Added `_unwrap_exception()` so `_classify_gemini_error()` detects real `429 RESOURCE_EXHAUSTED` / timeout errors accurately.
+3. **Model latency / timeout selection**: Live benchmarking showed `gemini-4-hydrogen` timed out at 15s (`APITimeoutError`), whereas **`gemini-3.1-flash-lite` responded in 4.08s** (and `gemini-3.5-flash-lite` in 8.26s). We made the model configurable via `.env` with `gemini-3.1-flash-lite` default and `gemini-3.5-flash-lite` fallback.
+
+### E. Extra Interview Questions
+**Q13: How do you handle concurrent checkout on both SQLite and PostgreSQL?**
+> On SQLite we force `BEGIN IMMEDIATE` inside `write_session()`. On PostgreSQL we use `SELECT ... FOR UPDATE` (`with_for_update()`) on the owning `users`/`accounts`/`orders` row inside the transaction. Both guarantee only one concurrent checkout creates an order.
+
+**Q14: How does your agent handle English and Hinglish + multi-turn memory?**
+> The hardened system prompt instructs Gemini to mirror English or Hinglish, format prices in `₹`, ask one clarifying question for vague requests, and use `preview_order` before confirming. Multi-turn context chains `previous_interaction_id` on the Interactions API and persists all messages + readable tool-call traces in `conversations` / `conversation_messages`.

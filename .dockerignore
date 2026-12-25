@@ -1,0 +1,11 @@
+.git
+.venv
+.env
+*.db*
+__pycache__
+.pytest_cache
+client/node_modules
+client/dist
+twiggy_genie_v1
+*.zip
+eval_results*.json

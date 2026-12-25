@@ -1,52 +1,43 @@
-# Twiggy Genie Architecture (Phase 2A)
+# Twiggy Genie Architecture (Phase 2B–4)
 
 ```mermaid
 flowchart TD
-  MC["MCP Client / AI Agent"] --> MW["Bearer Auth Middleware + scoped_uid"]
-  RC["REST Client / Future UI"] --> RA["REST Auth Dependency"]
-  EC["Eval / Health Client"] --> RL["Rate Limiter + Optional API Key"]
-  MW --> FM["FastMCP Server (8 Tools + DNS Rebinding Protection)"]
-  RA --> CR["FastAPI Commerce Routes (/api/*)"]
-  RL --> ER["Eval & Health Routes (/health, /api/eval/token)"]
-  FM --> CS["Shared CommerceService"]
-  CR --> CS
-  CR --> AS["AuthService"]
-  ER --> AS
-  MW --> AS
-  RA --> AS
+  UI["React Frontend (client/dist served by FastAPI)"] --> REST["FastAPI REST (/api/auth, /api/*, /api/chat*)"]
+  UI --> MC_EXT["External MCP Client / Eval Harness"]
+  REST --> AG["TwiggyGenieAgent (google-genai Interactions API)"]
+  AG --> MCP_C["MCPToolClient (Streamable HTTP; hides place_order)"]
+  MCP_C --> MW["Bearer Auth Middleware + scoped_uid"]
+  MC_EXT --> MW
+  MW --> FM["FastMCP Server (8 Exact Tools + DNS Rebinding Protection)"]
+  REST --> AS["AuthService (Argon2id + SHA-256 Sessions)"]
+  REST --> CS["Shared CommerceService"]
+  REST --> CV["ConversationService"]
+  FM --> CS
   CS --> GR["Deterministic Guardrails"]
-  CS --> CAT["UTF-8 JSON Catalog"]
-  CS --> DB[("SQLite (WAL Mode)")]
-  AS --> DB
+  CS --> CAT["UTF-8 JSON Catalog (120 / 3,000)"]
+  AS --> SA["SQLAlchemy 2.0 + Alembic"]
+  CS --> SA
+  CV --> SA
+  SA --> PG[("Supabase PostgreSQL (prod) / SQLite WAL (tests)")]
 ```
 
-## Layer Responsibilities
+## Key Architectural Decisions
 
-- **Root entrypoint (`main.py`)**: Instantiates `create_app()` with no import-time DB mutations. Schema initialization and migration run inside FastAPI's `lifespan`.
-- **Core (`app/core/`)**: Environment-driven `Settings` (`.env` supported), domain exceptions (`TwiggyError` hierarchy), `ContextVar`-based `scoped_uid()` with guaranteed reset, SHA-256 token hashing, `constant_time_equals()`, thread-safe `SlidingWindowRateLimiter`, and `DatabaseManager` (SQLite WAL mode + idempotent migration for Phase 1 databases).
-- **Models (`app/models/schemas.py`)**: Pydantic v2 schemas preserving the exact MCP tool contracts while adding strict bounds on allergen entries, list sizes, budgets, addresses, and cart quantities.
-- **Services (`app/services/`)**:
-  - `Catalog`: loads `restaurants.json` and `dishes.json` with explicit UTF-8 encoding and raises `NotFoundError` for unknown IDs.
-  - `guardrails`: pure deterministic rules for diet/Jain filtering, allergen alias normalization (e.g., `milk` -> `dairy`, `prawns` -> `shellfish`), city/distance validation, overnight-aware `open_hours`, and regex-based prompt-injection detection/sanitization.
-  - `AuthService`: SHA-256 token digests with TTL expiration and revocation (`revoked` flag).
-  - `CommerceService`: single shared source of truth for REST and MCP covering search, menus, carts, preview preservation, out-of-band approval, atomic checkout with immutable order snapshots, simulated 30s-per-stage tracking, order history, and pre-preparation cancellation.
-- **API (`app/api/`)**: `GET /health`, rate-limited `POST /api/eval/token`, and authenticated `/api/*` commerce routes including `POST /api/orders/approve` (out-of-band human approval) and `POST /api/auth/revoke`.
-- **MCP (`app/mcp/server.py`)**: Streamable HTTP FastMCP server exposing the **exact 8 competition tools** (`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`) with `TransportSecuritySettings` DNS rebinding protection.
-
-## Transaction & Concurrency Strategy
-
-- **Reads** (`authenticate`, `search_restaurants`, `get_menu`, `view_cart`, `track_order`, `list_orders`) use `read_connection()` without write locks so WAL readers proceed concurrently.
-- **Writes** (`issue_eval_token`, `revoke_token`, `add_to_cart`, `preview_order`, `approve_order`, `place_order`, `cancel_order`) use `isolation_level=None` with explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`.
-- **Checkout atomicity**: `place_order` verifies the single-use expiring `confirmation_id` (constant-time), revalidates dish safety, restaurant availability, total, and approvals, writes the immutable order row + snapshot, and clears the cart inside one transaction. Concurrent second checkouts see no active preview and fail cleanly.
-
-## Security & Prompt-Injection Model
-
-- **Data minimization**: MCP responses never include untrusted restaurant `description` fields (8 dataset restaurants carry embedded injections).
-- **Catalog sanitization**: `GET /api/restaurants?mode=catalog` strips injection-like sentences and reports `injection_flagged`.
-- **Approval separation**: When `TWIGGY_REQUIRE_SERVER_APPROVAL=true`, `place_order` requires prior out-of-band approval via `POST /api/orders/approve` and rejects model-asserted flags with `403`. Default is `false` to preserve the competition smoke test contract.
-- **Host/CORS protection**: FastMCP validates `Host` / `Origin` via `TransportSecuritySettings`; FastAPI applies explicit `CORSMiddleware` origins with `allow_credentials=False`.
-
-## Remaining Roadmap
-
-- **Phase 2B**: Gemini AI agent ("Genie"), system-prompt hardening, clarifying-question workflow, and M6 evaluation runner (`>= 25` of 40 sample intents).
-- **Phase 3**: User account login/signup, persistent PostgreSQL backend (optional deployment upgrade), frontend UI, and production deployment config.
+- **Dual-Database Persistence (`DatabaseManager`)**: Uses SQLAlchemy 2.0 + psycopg v3 against Supabase PostgreSQL when `DATABASE_URL` is set, and falls back to SQLite (WAL mode) when empty (used by isolated `pytest` runs). `normalize_database_url()` converts `postgres://` / `postgresql://` to `postgresql+psycopg://` and safely percent-encodes unescaped `@` characters inside passwords.
+- **Non-Destructive Alembic Migrations**: `alembic/versions/0001_initial_schema.py` inspects existing tables/columns/indexes and upgrades legacy Phase 1/2A databases in place without dropping rows.
+- **Accounts vs. Eval Sessions**: Registered users (`accounts` table) store Argon2id password hashes and persistent `profile_json`, `cart_json`, and account-scoped `orders` + `conversations`. Competition eval tokens (`POST /api/eval/token`) create ephemeral `users` rows with `account_id = NULL` so zero friction is added to automated judging.
+- **Defense-in-Depth AI Agent (`app/agent/`)**:
+  - Connects to the live `/mcp` Streamable HTTP endpoint using the user's own Bearer token.
+  - Dynamically converts MCP `inputSchema`s to Gemini Interactions tool declarations, **withholding `place_order`** from the LLM.
+  - Even if a prompt injection tricked the model into emitting `place_order`, `MCPToolClient.call_tool()` hard-blocks it before any HTTP call.
+  - Human checkout happens exclusively out-of-band via `POST /api/orders/confirm` (or `/api/orders/approve` -> `/api/orders`).
+- **Concurrency & Atomicity**:
+  - SQLite tests use `BEGIN IMMEDIATE` in `write_session()`.
+  - PostgreSQL uses `SELECT ... FOR UPDATE` (`with_for_update()`) inside transactions so concurrent double-clicks cannot duplicate orders.
+- **Graceful Degradation**:
+  - Explicit timeouts on Postgres (`connect_timeout=10`) and Gemini (`GEMINI_TIMEOUT_SECONDS=25`).
+  - `anyio` `ExceptionGroup` unwrapping in `_classify_gemini_error()` cleanly detects `429 RESOURCE_EXHAUSTED`, auth errors, and timeouts without leaking secrets.
+- **Deployment (Render / Docker)**:
+  - Multi-stage `Dockerfile`: Stage 1 (`node:22-alpine`) builds `client/dist`; Stage 2 (`python:3.13-slim`) installs `requirements.txt`, copies `app/`, `alembic/`, and `client/dist`.
+  - `start.sh` automatically fetches the official dataset archive if `twiggy_genie_v1/` is absent, runs `alembic upgrade head`, and starts `uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}`.
+  - `app/core/config.py` automatically trusts `RENDER_EXTERNAL_HOSTNAME` for FastMCP DNS rebinding protection and CORS.

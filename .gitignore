@@ -4,3 +4,7 @@ __pycache__/
 .env
 twiggy_genie_v1/
 *.zip
+
+client/node_modules/
+client/dist/
+eval_results*.json
